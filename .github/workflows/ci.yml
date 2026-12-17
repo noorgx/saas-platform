@@ -1,0 +1,48 @@
+name: ci
+on:
+  push: { branches: [main] }
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: { crate: [ingest, worker] }
+    defaults: { run: { working-directory: ${{ matrix.crate }} } }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: clippy, rustfmt }
+      - uses: Swatinem/rust-cache@v2
+        with: { workspaces: ${{ matrix.crate }} }
+      - run: sudo apt-get update && sudo apt-get install -y cmake
+      - run: cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked
+
+  typescript:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 24 }
+      - run: cd control-plane && npm install && npm run typecheck && node --test --import tsx src/*.test.ts
+      - run: cd web && npm install && npm run typecheck
+
+  terraform:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: infra/aws } }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: hashicorp/setup-terraform@v3
+      - run: terraform fmt -check && terraform init -backend=false && terraform validate
+
+  # Full stack: migrate, prove RLS isolation, run the data-plane pipeline test.
+  integration:
+    needs: [rust, typescript]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: cp .env.example .env && docker compose up -d --build --wait postgres redpanda
+      - run: bash scripts/migrate.sh
+      - run: bash db/test/run.sh
+      - run: docker compose up -d --build ingest worker && sleep 8 && bash scripts/dataplane_test.sh
