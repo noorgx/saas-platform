@@ -1,0 +1,5 @@
+01-signup-workspace.png: "Signup: a signed-in user with no tenant creates a workspace"
+02-first-api-key.png: "First API key shown once after signup (carried in a short-lived httpOnly cookie, never the URL)"
+03-dashboard.png: "Tenant dashboard: 1,260 events metered against the free quota, the key's last use, and the audit log built from the outbox"
+04-tests.png: "RLS isolation, data-plane (idempotency, quota, outbox, CQRS) and control-plane (signup, keys, audit, isolation) tests passing"
+05-load-test.png: "k6 at 3,000 events/s: 90,001 requests, 0 failed, p95 0.57 ms, read model fully caught up"

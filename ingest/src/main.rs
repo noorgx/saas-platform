@@ -7,7 +7,8 @@
 //! once (no event without its outbox message, no message without its event).
 mod auth;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -17,7 +18,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use moka::future::Cache;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,6 +30,8 @@ struct App {
     pool: PgPool,
     /// API key prefix -> (tenant_id, stored hash), cached briefly so most requests skip the DB lookup.
     key_cache: Cache<String, (Uuid, String)>,
+    /// API key prefix -> last successful use, flushed to the database every few seconds (never per request).
+    last_used: Mutex<HashMap<String, DateTime<Utc>>>,
 }
 type S = State<Arc<App>>;
 
@@ -81,7 +84,12 @@ async fn authenticate(app: &App, key: &str) -> Result<Option<Uuid>, StatusCode> 
         }
     };
     match row {
-        Some((tenant_id, hash)) if auth::verify(parsed.full, &hash) => Ok(Some(tenant_id)),
+        Some((tenant_id, hash)) if auth::verify(parsed.full, &hash) => {
+            if let Ok(mut m) = app.last_used.lock() {
+                m.insert(parsed.prefix.to_string(), Utc::now());
+            }
+            Ok(Some(tenant_id))
+        }
         _ => Ok(None),
     }
 }
@@ -137,6 +145,32 @@ async fn write_event(app: &App, tenant_id: Uuid, ev: &EventIn) -> Result<Option<
     }))
 }
 
+/// Writes the batched "last used" times in one call. A failed flush puts the batch back for the next try.
+async fn flush_last_used(app: Arc<App>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        tick.tick().await;
+        let batch = match app.last_used.lock() {
+            Ok(mut m) if !m.is_empty() => std::mem::take(&mut *m),
+            _ => continue,
+        };
+        let (prefixes, times): (Vec<String>, Vec<DateTime<Utc>>) = batch.clone().into_iter().unzip();
+        let res = sqlx::query("SELECT touch_api_keys($1, $2)")
+            .bind(&prefixes)
+            .bind(&times)
+            .execute(&app.pool)
+            .await;
+        if let Err(e) = res {
+            tracing::warn!(error = %e, keys = prefixes.len(), "last_used flush failed, will retry");
+            if let Ok(mut m) = app.last_used.lock() {
+                for (k, t) in batch {
+                    m.entry(k).and_modify(|cur| *cur = (*cur).max(t)).or_insert(t);
+                }
+            }
+        }
+    }
+}
+
 async fn health(State(app): S) -> impl IntoResponse {
     match sqlx::query("SELECT 1").execute(&app.pool).await {
         Ok(_) => (StatusCode::OK, "ok"),
@@ -160,7 +194,9 @@ async fn main() -> Result<()> {
             .max_capacity(50_000)
             .time_to_live(Duration::from_secs(30))
             .build(),
+        last_used: Mutex::new(HashMap::new()),
     });
+    tokio::spawn(flush_last_used(app.clone()));
     let router = Router::new()
         .route("/v1/events", post(ingest))
         .route("/health", get(health))

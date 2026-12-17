@@ -128,6 +128,7 @@ services:
       CONTROL_PLANE_URL: http://control-plane:8080
       AUTH_SECRET: ${AUTH_SECRET}
       AUTH_TRUST_HOST: 'true'
+      AUTH_URL: ${WEB_PUBLIC_URL:-http://localhost:3000}
       DEV_AUTH: ${DEV_AUTH:-0}
       KEYCLOAK_ISSUER: ${KEYCLOAK_ISSUER:-}
       KEYCLOAK_CLIENT_ID: ${KEYCLOAK_CLIENT_ID:-}
