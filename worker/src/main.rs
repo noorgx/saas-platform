@@ -15,7 +15,6 @@ use rdkafka::Message;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
 use rdkafka::producer::{FutureProducer, FutureRecord};
-use route::Projection;
 use serde_json::Value;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -38,21 +37,29 @@ async fn relay(pool: PgPool, producer: FutureProducer) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(250)).await;
             continue;
         }
-        let mut ids = Vec::with_capacity(rows.len());
+        // Enqueue the whole batch first, then wait for every acknowledgement together. Awaiting each send in
+        // turn cost one broker round trip per event and capped the relay at about 200 events/s.
+        let mut pending = Vec::with_capacity(rows.len());
         for (id, tenant_id, event_type, payload) in &rows {
             let msg = serde_json::to_string(&serde_json::json!({
                 "outbox_id": id, "tenant_id": tenant_id, "event_type": event_type, "payload": payload
             }))?;
             let key = id.to_string();
-            // Block until Redpanda accepts; only then do we mark it published.
-            producer
-                .send(
-                    FutureRecord::to(TOPIC).key(&key).payload(&msg),
-                    Duration::from_secs(10),
-                )
+            // send_result queues into librdkafka now (send() is lazy and would only queue when awaited).
+            let delivery = producer
+                .send_result(FutureRecord::to(TOPIC).key(&key).payload(&msg))
+                .map_err(|(e, _)| anyhow::anyhow!("queue outbox {id}: {e}"))?;
+            pending.push((*id, delivery));
+        }
+        // Only rows Redpanda accepted are marked published; any failure rolls the batch back for a retry (the
+        // projector is idempotent, so a re-sent row cannot double-count).
+        let mut ids = Vec::with_capacity(pending.len());
+        for (id, delivery) in pending {
+            delivery
                 .await
+                .map_err(|_| anyhow::anyhow!("publish outbox {id}: delivery canceled"))?
                 .map_err(|(e, _)| anyhow::anyhow!("publish outbox {id}: {e}"))?;
-            ids.push(*id);
+            ids.push(id);
         }
         sqlx::query("UPDATE outbox SET published_at = now() WHERE id = ANY($1)")
             .bind(&ids)
@@ -73,76 +80,100 @@ async fn projector(pool: PgPool, brokers: String) -> Result<()> {
     consumer.subscribe(&[TOPIC])?;
     tracing::info!("projector subscribed");
     loop {
-        let msg = match consumer.recv().await {
-            Ok(m) => m,
+        // Gather a batch: wait for one message, then take whatever else arrives within 20 ms (up to 2,000).
+        // One transaction per batch instead of per message: applying one at a time capped the projector at
+        // about 530 messages/s, far behind a 3,000 events/s hot path.
+        let mut batch: Vec<Value> = Vec::new();
+        match consumer.recv().await {
+            Ok(m) => batch.extend(m.payload().map(serde_json::from_slice::<Value>).transpose()?),
             Err(e) => {
                 tracing::warn!(error = %e, "kafka recv");
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
-        };
-        if let Some(payload) = msg.payload() {
-            let env: Value = serde_json::from_slice(payload).context("decode message")?;
-            // Retry the database until it accepts; never commit an offset for an unapplied message.
-            loop {
-                match apply(&pool, &env).await {
-                    Ok(()) => break,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "apply failed, retrying");
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                    }
+        }
+        while batch.len() < 2000 {
+            match tokio::time::timeout(Duration::from_millis(20), consumer.recv()).await {
+                Ok(Ok(m)) => batch.extend(m.payload().map(serde_json::from_slice::<Value>).transpose()?),
+                _ => break,
+            }
+        }
+        // Retry the database until it accepts; offsets are committed only after the batch is applied.
+        loop {
+            match apply_batch(&pool, &batch).await {
+                Ok(n) => {
+                    tracing::debug!(applied = n, batch = batch.len(), "projector batch");
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "apply failed, retrying");
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             }
         }
-        consumer.commit_message(&msg, CommitMode::Async)?;
+        consumer.commit_consumer_state(CommitMode::Async)?;
     }
 }
 
-/// Idempotent apply: claim the outbox id, and only then change the read model.
-async fn apply(pool: &PgPool, env: &Value) -> Result<()> {
-    let outbox_id = env["outbox_id"].as_i64().context("outbox_id")?;
-    let tenant_id: Uuid = env["tenant_id"].as_str().context("tenant_id")?.parse()?;
-    let event_type = env["event_type"].as_str().unwrap_or("");
+/// Idempotent batch apply: claim the outbox ids in one statement, then change the read models only for the
+/// ids this call claimed. A redelivered message is already claimed, so it cannot double-count.
+async fn apply_batch(pool: &PgPool, batch: &[Value]) -> Result<usize> {
+    let ids: Vec<i64> = batch.iter().filter_map(|e| e["outbox_id"].as_i64()).collect();
     let mut tx = pool.begin().await?;
-    let claimed = sqlx::query(
-        "INSERT INTO projection_applied (outbox_id) VALUES ($1) ON CONFLICT DO NOTHING",
+    let claimed: Vec<i64> = sqlx::query_scalar(
+        "INSERT INTO projection_applied (outbox_id) SELECT unnest($1::bigint[])
+         ON CONFLICT DO NOTHING RETURNING outbox_id",
     )
-    .bind(outbox_id)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if claimed == 0 {
-        tx.rollback().await.ok(); // already projected
-        return Ok(());
+    .bind(&ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    let claimed: std::collections::HashSet<i64> = claimed.into_iter().collect();
+    let mut envs = Vec::new();
+    let mut routed = Vec::new();
+    for env in batch {
+        let Some(id) = env["outbox_id"].as_i64() else { continue };
+        if !claimed.contains(&id) {
+            continue; // already projected
+        }
+        let tenant: Uuid = env["tenant_id"].as_str().context("tenant_id")?.parse()?;
+        routed.push((tenant, route::route(env["event_type"].as_str().unwrap_or(""), &env["payload"])));
+        envs.push(env);
     }
-    match route::route(event_type, &env["payload"]) {
-        Projection::Usage { period } => {
-            sqlx::query(
-                "INSERT INTO usage_counter (tenant_id, period, count) VALUES ($1, $2, 1)
-                 ON CONFLICT (tenant_id, period) DO UPDATE SET count = usage_counter.count + 1",
-            )
-            .bind(tenant_id)
-            .bind(&period)
-            .execute(&mut *tx)
-            .await?;
-        }
-        Projection::Audit => {
-            sqlx::query(
-                "INSERT INTO audit_log (tenant_id, actor, action, target, metadata)
-                 VALUES ($1, $2, $3, $4, $5)",
-            )
-            .bind(tenant_id)
-            .bind(env["payload"]["actor"].as_str().unwrap_or("system"))
-            .bind(event_type)
-            .bind(env["payload"]["target"].as_str())
-            .bind(&env["payload"])
-            .execute(&mut *tx)
-            .await?;
-        }
-        Projection::Ignore => {}
+    let (usage, audit) = route::aggregate(&routed);
+    if !usage.is_empty() {
+        let (t, p, n): (Vec<Uuid>, Vec<String>, Vec<i64>) =
+            usage.into_iter().fold((vec![], vec![], vec![]), |(mut t, mut p, mut n), (a, b, c)| {
+                t.push(a);
+                p.push(b);
+                n.push(c);
+                (t, p, n)
+            });
+        sqlx::query(
+            "INSERT INTO usage_counter (tenant_id, period, count)
+             SELECT * FROM unnest($1::uuid[], $2::text[], $3::bigint[])
+             ON CONFLICT (tenant_id, period) DO UPDATE SET count = usage_counter.count + EXCLUDED.count",
+        )
+        .bind(&t)
+        .bind(&p)
+        .bind(&n)
+        .execute(&mut *tx)
+        .await?;
+    }
+    for i in audit {
+        let env = envs[i];
+        sqlx::query(
+            "INSERT INTO audit_log (tenant_id, actor, action, target, metadata) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(routed[i].0)
+        .bind(env["payload"]["actor"].as_str().unwrap_or("system"))
+        .bind(env["event_type"].as_str().unwrap_or(""))
+        .bind(env["payload"]["target"].as_str())
+        .bind(&env["payload"])
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
-    Ok(())
+    Ok(claimed.len())
 }
 
 #[tokio::main]
@@ -158,6 +189,8 @@ async fn main() -> Result<()> {
     let producer: FutureProducer = ClientConfig::new()
         .set("bootstrap.servers", &brokers)
         .set("acks", "all")
+        .set("linger.ms", "5")
+        .set("queue.buffering.max.messages", "200000")
         .create()?;
     let relay_task = tokio::spawn(relay(pool.clone(), producer));
     let proj_task = tokio::spawn(projector(pool, brokers));
