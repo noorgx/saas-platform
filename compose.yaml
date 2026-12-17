@@ -1,0 +1,139 @@
+name: saas
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: saas
+    command:
+    - postgres
+    - -c
+    - shared_buffers=256MB
+    - -c
+    - max_connections=200
+    - -c
+    - synchronous_commit=off
+    volumes:
+    - ./db/migrations:/migrations:ro
+    ports:
+    - 127.0.0.1:5435:5432
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - pg_isready -U postgres
+      interval: 3s
+      retries: 20
+    mem_limit: 512m
+  migrator:
+    image: postgres:18
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+    - ./db:/db:ro
+    entrypoint:
+    - sh
+    - -c
+    - 'set -e
+
+      for f in /db/migrations/*.sql; do echo "-- $$f"; psql -h postgres -U postgres -d saas -v ON_ERROR_STOP=1 -f "$$f"; done
+
+      echo MIGRATIONS_DONE
+
+      '
+    restart: 'no'
+  redpanda:
+    image: redpandadata/redpanda:v25.3.18
+    command:
+    - redpanda
+    - start
+    - --mode
+    - dev-container
+    - --smp
+    - '2'
+    - --memory
+    - 900M
+    - --overprovisioned
+    - --kafka-addr
+    - PLAINTEXT://0.0.0.0:9092
+    - --advertise-kafka-addr
+    - PLAINTEXT://redpanda:9092
+    mem_limit: 1300m
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - rpk cluster health | grep -q Healthy
+      interval: 5s
+      retries: 20
+  ingest:
+    build: ./ingest
+    environment:
+      DATABASE_URL: postgres://saas_app:${SAAS_APP_PASSWORD}@postgres:5432/saas
+      PORT: '8080'
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+    - 127.0.0.1:8081:8080
+    mem_limit: 256m
+    deploy:
+      replicas: 1
+  worker:
+    build: ./worker
+    environment:
+      DATABASE_URL: postgres://saas_worker:lab-only-worker@postgres:5432/saas
+      KAFKA_BROKERS: redpanda:9092
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_started
+    mem_limit: 256m
+  control-plane:
+    build: ./control-plane
+    environment:
+      DATABASE_URL: postgres://saas_app:${SAAS_APP_PASSWORD}@postgres:5432/saas
+      PORT: '8080'
+      DEV_AUTH: ${DEV_AUTH:-0}
+      KEYCLOAK_ISSUER: ${KEYCLOAK_ISSUER:-}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      STRIPE_PRICE_PRO: ${STRIPE_PRICE_PRO:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+    - 127.0.0.1:8082:8080
+    mem_limit: 256m
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8
+    command:
+    - start-dev
+    - --import-realm
+    - --http-port=8080
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
+      KC_HEALTH_ENABLED: 'true'
+    volumes:
+    - ./keycloak:/opt/keycloak/data/import:ro
+    ports:
+    - 127.0.0.1:8083:8080
+    mem_limit: 768m
+  web:
+    build: ./web
+    environment:
+      CONTROL_PLANE_URL: http://control-plane:8080
+      AUTH_SECRET: ${AUTH_SECRET}
+      AUTH_TRUST_HOST: 'true'
+      DEV_AUTH: ${DEV_AUTH:-0}
+      KEYCLOAK_ISSUER: ${KEYCLOAK_ISSUER:-}
+      KEYCLOAK_CLIENT_ID: ${KEYCLOAK_CLIENT_ID:-}
+      KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:-}
+    depends_on:
+    - control-plane
+    ports:
+    - 127.0.0.1:3000:3000
+    mem_limit: 512m
