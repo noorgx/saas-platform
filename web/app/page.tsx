@@ -1,5 +1,12 @@
 import { auth, signIn, signOut } from '@/auth';
+import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
+
+async function dismissNewKey() {
+  'use server';
+  (await cookies()).delete('new_api_key');
+  redirect('/');
+}
 
 async function cp(path: string, token: string) {
   const base = process.env.CONTROL_PLANE_URL ?? 'http://control-plane:8080';
@@ -35,6 +42,7 @@ export default async function Home() {
   const used = usage?.quota?.used ?? 0;
   const limit = usage?.quota?.quota_limit ?? 1;
   const pct = Math.min(100, Math.round((used / limit) * 100));
+  const newKey = (await cookies()).get('new_api_key')?.value;
 
   return (
     <>
@@ -46,6 +54,14 @@ export default async function Home() {
         <form action={async () => { 'use server'; await signOut({ redirectTo: '/' }); }}><button className="btn ghost" type="submit">Sign out</button></form>
       </header>
       <main>
+        {newKey ? (
+          <div className="card wide notice" role="status">
+            <h2>Your first API key</h2>
+            <p>Store it now; it is not shown again.</p>
+            <p><code>{newKey}</code></p>
+            <form action={dismissNewKey}><button type="submit">I have stored it</button></form>
+          </div>
+        ) : null}
         <div className="card">
           <h2>Usage this month</h2>
           <div className="stat">{used.toLocaleString()} <span className="muted" style={{ fontSize: 14 }}>/ {limit.toLocaleString()} events</span></div>

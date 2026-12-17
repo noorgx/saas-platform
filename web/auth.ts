@@ -17,7 +17,7 @@ if (process.env.DEV_AUTH === '1') {
       credentials: { email: { label: 'Email' } },
       authorize: (c) => {
         const email = String(c?.email ?? 'demo@acme.test');
-        const sub = 'dev-' + email;
+        const sub = 'dev-' + email.toLowerCase().replace(/[^a-z0-9]/g, '-'); // no dots: the token splits on the first one
         return { id: sub, email, name: email, accessToken: `dev.${sub}.${email}` } as never;
       },
     }) as never,

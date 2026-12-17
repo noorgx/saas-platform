@@ -29,20 +29,14 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    environment:
-      PGPASSWORD: ${POSTGRES_PASSWORD}
     volumes:
     - ./db:/db:ro
-    entrypoint:
-    - sh
-    - -c
-    - 'set -e
-
-      for f in /db/migrations/*.sql; do echo "-- $$f"; psql -h postgres -U postgres -d saas -v ON_ERROR_STOP=1 -f "$$f"; done
-
-      echo MIGRATIONS_DONE
-
-      '
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGHOST: postgres
+      PGUSER: postgres
+      PGDATABASE: saas
+    entrypoint: ["sh", "/db/migrate.sh", "/db/migrations"]
     restart: 'no'
   redpanda:
     image: redpandadata/redpanda:v25.3.18
@@ -75,6 +69,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
     ports:
     - 127.0.0.1:8081:8080
     mem_limit: 256m
@@ -88,6 +84,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
       redpanda:
         condition: service_started
     mem_limit: 256m
@@ -104,6 +102,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
     ports:
     - 127.0.0.1:8082:8080
     mem_limit: 256m

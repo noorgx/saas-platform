@@ -10,7 +10,8 @@ async function proxy(req: NextRequest, path: string[]) {
   const body = req.method === 'GET' || req.method === 'DELETE' ? undefined : await req.text();
   const r = await fetch(`${CP}/${path.join('/')}${req.nextUrl.search}`, {
     method: req.method,
-    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    // Forward the caller's content type: labelling every body as JSON made form posts fail with 400.
+    headers: { authorization: `Bearer ${token}`, ...(body ? { 'content-type': req.headers.get('content-type') ?? 'application/json' } : {}) },
     body,
   });
   return new Response(await r.text(), { status: r.status, headers: { 'content-type': 'application/json' } });

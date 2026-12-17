@@ -19,3 +19,5 @@ code { background: #f1f3f5; padding: 1px 5px; border-radius: 3px; font-size: 12p
 button, .btn { font: inherit; padding: 7px 12px; border: 1px solid var(--accent); background: var(--accent); color: #fff; border-radius: 6px; cursor: pointer; text-decoration: none; }
 .btn.ghost { background: #fff; color: var(--accent); }
 .pill { font-size: 11px; padding: 2px 8px; border-radius: 10px; background: #e7f5ff; color: #1971c2; }
+.notice { border-color: #74c0fc; background: #e7f5ff; }
+.error { color: #c92a2a; }

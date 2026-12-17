@@ -18,9 +18,13 @@ const jwks = issuer ? createRemoteJWKSet(new URL(`${issuer}/protocol/openid-conn
 
 async function verifyToken(token: string): Promise<{ sub: string; email: string }> {
   if (process.env.DEV_AUTH === '1' && token.startsWith('dev.')) {
-    // Format: dev.<sub>.<email> — only when DEV_AUTH is on (never in production).
-    const [, sub, email] = token.split('.');
-    if (!sub || !email) throw new Error('bad dev token');
+    // Format: dev.<sub>.<email>, only when DEV_AUTH is on (never in production). The sub has no dots; the
+    // email does, so split at the first dot after the prefix only.
+    const rest = token.slice('dev.'.length);
+    const dot = rest.indexOf('.');
+    const sub = dot > 0 ? rest.slice(0, dot) : '';
+    const email = dot > 0 ? rest.slice(dot + 1) : '';
+    if (!sub || !email.includes('@')) throw new Error('bad dev token');
     return { sub, email };
   }
   if (!jwks) throw new Error('KEYCLOAK_ISSUER not set');

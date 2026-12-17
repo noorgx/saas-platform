@@ -12,7 +12,9 @@ echo "health:  $(curl -s $CP/health)"
 echo "pre-signup /v1/me (no tenant yet): $(curl -s -o /dev/null -w '%{http_code}' "${H[@]}" $CP/v1/me) (want 403)"
 SIGNUP=$(curl -s -XPOST "${H[@]}" -d "{\"name\":\"Co\",\"slug\":\"$SLUG\",\"plan\":\"free\"}" $CP/v1/signup)
 echo "signup:  $(echo "$SIGNUP" | python -c 'import sys,json;d=json.load(sys.stdin);print("tenant",d.get("tenantId","?")[:8],"apiKey",d.get("apiKey","?")[:14]+"...")')"
-echo "me:      $(curl -s "${H[@]}" $CP/v1/me | python -c 'import sys,json;d=json.load(sys.stdin);print(d["tenant"]["slug"],d["user"]["role"])')"
+ME=$(curl -s "${H[@]}" $CP/v1/me)
+echo "me:      $(echo "$ME" | python -c 'import sys,json;d=json.load(sys.stdin);print(d["tenant"]["slug"],d["user"]["role"],d["user"]["email"])') (want $EMAIL)"
+echo "$ME" | python -c "import sys,json; e=json.load(sys.stdin)['user']['email']; sys.exit(0 if e=='$EMAIL' else 'FAIL: me.email is '+e+', want $EMAIL')"
 echo "keys:    $(curl -s "${H[@]}" $CP/v1/keys | python -c 'import sys,json;print(len(json.load(sys.stdin)),"key(s)")')"
 curl -s -XPOST "${H[@]}" -d '{"name":"second"}' $CP/v1/keys >/dev/null
 echo "+1 key:  $(curl -s "${H[@]}" $CP/v1/keys | python -c 'import sys,json;print(len(json.load(sys.stdin)),"keys")')"
